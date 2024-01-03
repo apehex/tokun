@@ -1,7 +1,11 @@
 """Tensorflow port of the tutorial by Andrej Karpathy: https://github.com/karpathy/nn-zero-to-hero/blob/master/lectures/makemore/"""
 
+import datetime
+import math
+import os
 import random
 
+import tensorboard as tb
 import tensorflow as tf
 
 # META ########################################################################
@@ -14,15 +18,12 @@ N_SAMPLE = 32
 
 N_STEPS = 1024
 N_BATCH = 4096
-TRAINING_RATE = 1
 
-# DATA ########################################################################
+G_REGULARIZATION = 1.
 
-USERNAMES = open('.data/usernames.txt', 'r').read().splitlines()
-random.shuffle(USERNAMES)
+R_TRAINING = 1.
 
-N1 = int(0.8 * len(USERNAMES))
-N2 = int(0.9 * len(USERNAMES))
+VERSION = 'batch-norm'
 
 # N-GRAMS #####################################################################
 
@@ -49,12 +50,6 @@ def dataset(words: list, context: int=N_CONTEXT, depth: int=N_ENCODING) -> tuple
     __x = [encode(__n) for __w in words for __n in ngrams(word=__w, length=context)]
     __y = [__i for __w in words for __i in encode(__w + '.')]
     return tf.one_hot(indices=__x, depth=depth, dtype=tf.dtypes.float32), tf.one_hot(indices=__y, depth=depth, dtype=tf.dtypes.float32)
-
-# SPLIT #######################################################################
-
-X_TRAIN, Y_TRAIN = dataset(words=USERNAMES[:N1], context=N_CONTEXT)
-X_DEV, Y_DEV = dataset(words=USERNAMES[N1:N2], context=N_CONTEXT)
-X_TEST, Y_TEST = dataset(words=USERNAMES[N2:], context=N_CONTEXT)
 
 # MODEL #######################################################################
 
@@ -139,8 +134,11 @@ def sample(model: Model, context: int=N_CONTEXT, depth: int=N_ENCODING, max_leng
 
 # TRAIN #######################################################################
 
-def step(model: Model, x: tf.Tensor, y: tf.Tensor, rate: int=TRAINING_RATE) -> None:
+def step(model: Model, x: tf.Tensor, y: tf.Tensor, rate: float=R_TRAINING) -> tuple:
     with tf.GradientTape() as __tape:
+        # grad / data
+        __ratios = []
+        # compute gradient on these
         __tape.watch(model.parameters)
         # forward
         __loss = loss(y, model(x))
@@ -149,30 +147,84 @@ def step(model: Model, x: tf.Tensor, y: tf.Tensor, rate: int=TRAINING_RATE) -> N
         # update the model
         for __i in range(len(model.parameters)):
             model.parameters[__i].assign_sub(rate * __grad[__i])
+            __ratios.append(math.log10(tf.math.reduce_std(rate * __grad[__i]) / tf.math.reduce_std(model.parameters[__i])))
+    return __loss, __ratios
 
-def train(model: Model, x_train: tf.Tensor, y_train: tf.Tensor, x_test: tf.Tensor, y_test:tf.Tensor, steps: int=N_STEPS, batch: int=N_BATCH, rate: int=TRAINING_RATE) -> None:
+def train(model: Model, x_train: tf.Tensor, y_train: tf.Tensor, x_test: tf.Tensor, y_test:tf.Tensor, steps: int=N_STEPS, batch: int=N_BATCH, rate: float=R_TRAINING) -> tuple:
+    __n_variables = len(model.parameters)
+    __train_loss = []
+    __test_loss = []
+    __ratios = []
     for __i in range(steps + 1):
         # random batch
         __indices = random.sample(population=range(x_train.shape[0]), k=batch)
         __x = tf.gather(params=x_train, indices=__indices, axis=0)
         __y = tf.gather(params=y_train, indices=__indices, axis=0)
         # update the model
-        step(model=model, x=__x, y=__y, rate=rate)
-        # compute loss
-        if __i % 128 == 0:
-            __train_loss = loss(target_y=y_train, predicted_y=model(x_train))
-            __test_loss = loss(target_y=y_test, predicted_y=model(x_test))
-            # log the progress
-            print('[epoch {epoch}] train loss: {train} test loss: {test}'.format(epoch=__i, train=__train_loss, test=__test_loss))
+        __loss, __r = step(model=model, x=__x, y=__y, rate=rate)
+        # save loss
+        __train_loss.append((__i, __loss))
+        # save ratios grad / data
+        __ratios.append(__r)
+        # log the progress
+        if __i % int(0.1 * steps) == 0:
+            __test_loss.append((__i, loss(target_y=y_test, predicted_y=model(x_test))))
+            print('[epoch {epoch}] train loss: {train} test loss: {test}'.format(epoch=__i, train=__train_loss[-1][1], test=__test_loss[-1][1]))
+    return __train_loss, __test_loss, __ratios
+
+# SAVE ########################################################################
+
+def save_model_histograms(model: Model, step: int, summary: 'ResourceSummaryWriter') -> None:
+    with summary.as_default():
+        for __p in model.parameters:
+            tf.summary.histogram(__p.name, __p, step=step)
+
+def save_loss_plot(data: list, name: str, summary: 'ResourceSummaryWriter') -> None:
+    with summary.as_default():
+        for __i, __l in data:
+            tf.summary.scalar(name, __l, step=__i)
+
+def save_ratios_plot(data: list, model: Model, summary: 'ResourceSummaryWriter') -> None:
+    with summary.as_default():
+        for __i, __ratios in enumerate(data):
+            for __j, __r in enumerate(__ratios):
+                tf.summary.scalar(model.parameters[__j].name + '_log10(gradient/value)', __r, step=__i)
 
 # TEST ########################################################################
+
+# DATA ########################################################################
+
+USERNAMES = open('.data/usernames.txt', 'r').read().splitlines()
+random.shuffle(USERNAMES)
+
+N1 = int(0.8 * len(USERNAMES))
+N2 = int(0.9 * len(USERNAMES))
+
+# SPLIT #######################################################################
+
+X_TRAIN, Y_TRAIN = dataset(words=USERNAMES[:N1], context=N_CONTEXT)
+X_DEV, Y_DEV = dataset(words=USERNAMES[N1:N2], context=N_CONTEXT)
+X_TEST, Y_TEST = dataset(words=USERNAMES[N2:], context=N_CONTEXT)
 
 # MAIN ########################################################################
 
 MODEL = Model()
-train(model=MODEL, x_train=X_TRAIN, y_train=Y_TRAIN, x_test=X_TEST, y_test=Y_TEST, steps=N_STEPS, batch=N_BATCH, rate=TRAINING_RATE)
+L_TRAIN, L_TEST, G_RATIOS = train(model=MODEL, x_train=X_TRAIN, y_train=Y_TRAIN, x_test=X_TEST, y_test=Y_TEST, steps=N_STEPS, batch=N_BATCH, rate=R_TRAINING)
 
 # VIZ #########################################################################
 
 # tf.argmax(X_TRAIN, axis=-1) # convert one_hot to indices and check the dataset
 # tf.argmax(Y_TRAIN, axis=-1)
+
+PATH = os.path.join('.logs/', VERSION, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+SUMMARY = tf.summary.create_file_writer(PATH)
+
+# plot model stats
+save_model_histograms(model=MODEL, step=N_STEPS, summary=SUMMARY)
+
+# plot loss
+save_loss_plot(data=L_TRAIN, name='train_loss', summary=SUMMARY)
+save_loss_plot(data=L_TEST, name='test_loss', summary=SUMMARY)
+
+# plot log10(gradient / value)
+save_ratios_plot(data=G_RATIOS, model=MODEL, summary=SUMMARY)
