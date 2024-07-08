@@ -27,7 +27,7 @@ import tokun.pipeline
 
 # MIXED PRECISION #############################################################
 
-ks.config.set_dtype_policy("mixed_float16") # mixed_bfloat16 on TPUs
+ks.config.set_dtype_policy("mixed_bfloat16") # mixed_bfloat16 on TPUs
 
 # DEVICES #####################################################################
 
