@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "tokun"
-version = "0.16.8"
+version = "0.17.0"
 description = "Byte level VAE models."
 authors = ["apehex <17317183+apehex@users.noreply.github.com>"]
 readme = ".github/README.md"
